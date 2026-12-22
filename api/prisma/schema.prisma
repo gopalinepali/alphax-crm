@@ -1,0 +1,216 @@
+// Multi-tenant CRM schema.
+// Tenant isolation rule: every tenant-owned table carries `organizationId`,
+// and every query in the service layer filters on it (see src/lib/tenant.ts).
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "debian-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  ADMIN
+  MANAGER
+  SALES_REP
+}
+
+enum CampaignStatus {
+  PENDING
+  DISCOVERING
+  SCORING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum LeadStage {
+  NEW
+  CONTACTED
+  QUALIFIED
+  PROPOSAL
+  WON
+  LOST
+}
+
+enum ScoreStatus {
+  PENDING
+  SCORING
+  SCORED
+  FAILED
+}
+
+enum ScoreTier {
+  HOT
+  WARM
+  COLD
+}
+
+model Organization {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  createdAt DateTime @default(now())
+
+  users      User[]
+  icp        IdealCustomerProfile?
+  campaigns  Campaign[]
+  leads      Lead[]
+  notes      Note[]
+  activities Activity[]
+}
+
+model User {
+  id             String   @id @default(cuid())
+  organizationId String
+  email          String   @unique
+  name           String
+  passwordHash   String
+  role           Role     @default(SALES_REP)
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization  Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  assignedLeads Lead[]       @relation("LeadAssignee")
+  notes         Note[]
+  activities    Activity[]
+  campaigns     Campaign[]
+
+  @@index([organizationId])
+}
+
+model IdealCustomerProfile {
+  id               String   @id @default(cuid())
+  organizationId   String   @unique
+  description      String   @default("")
+  targetCategories String[]
+  targetLocations  String[]
+  keywords         String[]
+  excludedKeywords String[]
+  minRating        Float?
+  minReviews       Int?
+  requireWebsite   Boolean  @default(false)
+  // Bumped whenever qualification criteria change; leads scored against an
+  // older version are "stale" and get re-evaluated in the background.
+  version          Int      @default(1)
+  updatedAt        DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+}
+
+model Campaign {
+  id             String         @id @default(cuid())
+  organizationId String
+  createdById    String?
+  name           String
+  category       String
+  keywords       String[]
+  location       String
+  maxResults     Int            @default(40)
+  status         CampaignStatus @default(PENDING)
+  totalFound     Int            @default(0)
+  newLeads       Int            @default(0)
+  duplicates     Int            @default(0)
+  error          String?
+  startedAt      DateTime?
+  completedAt    DateTime?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdBy    User?        @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  leads        Lead[]
+  activities   Activity[]
+
+  @@index([organizationId, createdAt])
+}
+
+model Lead {
+  id              String      @id @default(cuid())
+  organizationId  String
+  campaignId      String?
+  // Stable identity used for de-duplication within a tenant
+  // (Google place id when available, otherwise domain / phone / name).
+  dedupeKey       String
+  placeId         String?
+  name            String
+  category        String?
+  address         String?
+  city            String?
+  phone           String?
+  normalizedPhone String?
+  website         String?
+  domain          String?
+  rating          Float?
+  reviewCount     Int?
+  latitude        Float?
+  longitude       Float?
+  businessStatus  String?
+  description     String?
+  source          String      @default("google_places")
+  stage           LeadStage   @default(NEW)
+  assignedToId    String?
+  score           Int?
+  scoreTier       ScoreTier?
+  scoreReasoning  String?
+  scoreFactors    Json?
+  scoreStatus     ScoreStatus @default(PENDING)
+  scoreProvider   String?
+  scoredIcpVersion Int?
+  scoredAt        DateTime?
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  campaign     Campaign?    @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+  assignedTo   User?        @relation("LeadAssignee", fields: [assignedToId], references: [id], onDelete: SetNull)
+  notes        Note[]
+  activities   Activity[]
+
+  @@unique([organizationId, dedupeKey])
+  @@index([organizationId, stage])
+  @@index([organizationId, score])
+  @@index([organizationId, campaignId])
+  @@index([organizationId, assignedToId])
+  @@index([organizationId, domain])
+  @@index([organizationId, normalizedPhone])
+}
+
+model Note {
+  id             String   @id @default(cuid())
+  organizationId String
+  leadId         String
+  authorId       String?
+  body           String
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  lead         Lead         @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  author       User?        @relation(fields: [authorId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, leadId])
+}
+
+model Activity {
+  id             String   @id @default(cuid())
+  organizationId String
+  leadId         String?
+  campaignId     String?
+  actorId        String?
+  type           String
+  message        String
+  metadata       Json?
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  lead         Lead?        @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  campaign     Campaign?    @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  actor        User?        @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, leadId, createdAt])
+  @@index([organizationId, createdAt])
+}

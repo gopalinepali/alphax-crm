@@ -1,0 +1,103 @@
+# One command: docker compose up --build
+# App:  http://localhost:8080   (demo logins on the sign-in page)
+# API:  http://localhost:4000/api/health
+
+x-api-env: &api-env
+  NODE_ENV: production
+  DATABASE_URL: postgresql://${POSTGRES_USER:-crm}:${POSTGRES_PASSWORD:-crm}@postgres:5432/${POSTGRES_DB:-crm}
+  REDIS_URL: redis://redis:6379
+  JWT_SECRET: ${JWT_SECRET:-dev-only-insecure-secret-change-me}
+  JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-12h}
+  CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:8080,http://localhost:5173}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+  GOOGLE_PLACES_API_KEY: ${GOOGLE_PLACES_API_KEY:-}
+  ENRICH_FETCH_WEBSITES: ${ENRICH_FETCH_WEBSITES:-false}
+  PLACES_RATE_LIMIT_PER_SEC: ${PLACES_RATE_LIMIT_PER_SEC:-5}
+  AI_RATE_LIMIT_PER_MIN: ${AI_RATE_LIMIT_PER_MIN:-60}
+  DISCOVERY_CONCURRENCY: ${DISCOVERY_CONCURRENCY:-2}
+  SCORING_CONCURRENCY: ${SCORING_CONCURRENCY:-4}
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-crm}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-crm}
+      POSTGRES_DB: ${POSTGRES_DB:-crm}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "${POSTGRES_HOST_PORT:-5433}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-crm} -d ${POSTGRES_DB:-crm}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: { context: ./api, target: runtime }
+    command: ["api"]
+    environment:
+      <<: *api-env
+      PORT: 4000
+      SEED_DEMO_DATA: ${SEED_DEMO_DATA:-true}
+    ports:
+      - "4000:4000"
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:4000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    restart: unless-stopped
+
+  worker:
+    build: { context: ./api, target: runtime }
+    command: ["worker"]
+    environment: *api-env
+    depends_on:
+      api: { condition: service_healthy } # migrations are applied by the api container
+    restart: unless-stopped
+    # Scale horizontally: docker compose up --scale worker=3
+    # Rate limits are enforced in Redis, so more workers do not exceed API quotas.
+
+  web:
+    build: { context: ./web }
+    ports:
+      - "8080:80"
+    depends_on:
+      api: { condition: service_healthy }
+    restart: unless-stopped
+
+  # Test runner (not started by default):
+  #   docker compose --profile test run --rm api-test
+  api-test:
+    profiles: ["test"]
+    build: { context: ./api, target: build }
+    environment:
+      <<: *api-env
+      NODE_ENV: test
+    command: ["sh", "-c", "npx prisma migrate deploy && npx vitest run && npx vitest run --config vitest.integration.config.ts"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+volumes:
+  pgdata:
+  redisdata:
